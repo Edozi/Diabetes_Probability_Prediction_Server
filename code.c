@@ -6,6 +6,14 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <stdarg.h>
+#include <limits.h>
+#include <signal.h>
 
 /* =========================================
    GLOBAL CONFIGURATION PARAMETERS
@@ -878,7 +886,7 @@ void *crossValidationWorker(void *arg)
 }
 
 /* This is the cross validation workflow orchestrator */
-int runCrossValidation(Dataset *dataset, int k)
+int runCrossValidation(Dataset *dataset, int k, double *overallAccuracyOut)
 {
     if (dataset == NULL ||
         dataset->features == NULL ||
@@ -891,6 +899,11 @@ int runCrossValidation(Dataset *dataset, int k)
 
     if (CV_FOLDS <= 1 || CV_FOLDS > dataset->sampleCount) {
         fprintf(stderr, "[SERVER] Invalid number of cross-validation folds.\n");
+        return -1;
+    }
+
+    if (overallAccuracyOut == NULL) {
+        fprintf(stderr, "[SERVER] Invalid accuracy output pointer.\n");
         return -1;
     }
 
@@ -1006,6 +1019,7 @@ int runCrossValidation(Dataset *dataset, int k)
     }
 
     double overallAccuracy = totalAccuracy / CV_FOLDS;
+    *overallAccuracyOut = overallAccuracy;
 
     printf(
         "[SERVER] %d-Fold Cross Validation Completed. Overall Accuracy: %.2f%%\n",
@@ -1018,12 +1032,821 @@ int runCrossValidation(Dataset *dataset, int k)
 
 
 /* =========================================
+   TCP FUNCTIONS
+   ========================================= */
+int sendAll(int clientSocket, const char *message)
+{
+    size_t totalSent = 0;
+    size_t messageLength = strlen(message);
+
+    while (totalSent < messageLength) {
+        ssize_t sent = send(
+            clientSocket,
+            message + totalSent,
+            messageLength - totalSent,
+            MSG_NOSIGNAL
+        );
+
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return -1;
+        }
+
+        if (sent == 0) {
+            return -1;
+        }
+
+        totalSent += (size_t)sent;
+    }
+
+    return 0;
+}
+
+int sendFormatted(int clientSocket, const char *format, ...)
+{
+    char buffer[2048];
+
+    va_list args;
+    va_start(args, format);
+
+    int length = vsnprintf(buffer, sizeof(buffer), format, args);
+
+    va_end(args);
+
+    if (length < 0 || (size_t)length >= sizeof(buffer)) {
+        return -1;
+    }
+
+    return sendAll(clientSocket, buffer);
+}
+
+static int receiveByte(int clientSocket, unsigned char *byte)
+{
+    while (1) {
+
+        ssize_t received = recv(clientSocket, byte, 1, 0);
+
+        if (received == 1) {
+            return 1;
+        }
+
+        if (received == 0) {
+            return 0;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        return -1;
+    }
+}
+
+int readClientLine(int clientSocket, char *buffer, size_t bufferSize)
+{
+    if (buffer == NULL || bufferSize < 2) {
+        return -1;
+    }
+
+    size_t position = 0;
+    int overflow = 0;
+
+    while (1) {
+
+        unsigned char ch;
+
+        int result = receiveByte(clientSocket, &ch);
+
+        if (result <= 0) {
+            return result;
+        }
+
+        /*
+         * Basic Telnet negotiation handling.
+         * IAC is 255. WILL/DO requests are rejected.
+         */
+        if (ch == 255) {
+
+            unsigned char command;
+            unsigned char option;
+
+            if (receiveByte(clientSocket, &command) != 1 ||
+                receiveByte(clientSocket, &option) != 1) {
+                return -1;
+            }
+
+            if (command == 251) {          /* WILL */
+                unsigned char response[] = {255, 254, option}; /* DONT */
+                send(clientSocket, response, sizeof(response), MSG_NOSIGNAL);
+            }
+            else if (command == 253) {     /* DO */
+                unsigned char response[] = {255, 252, option}; /* WONT */
+                send(clientSocket, response, sizeof(response), MSG_NOSIGNAL);
+            }
+            else if (command == 250) {
+
+                /* Skip Telnet subnegotiation until IAC SE. */
+                unsigned char previous = 0;
+
+                while (1) {
+
+                    unsigned char current;
+
+                    if (receiveByte(clientSocket, &current) != 1) {
+                        return -1;
+                    }
+
+                    if (previous == 255 && current == 240) {
+                        break;
+                    }
+
+                    previous = current;
+                }
+            }
+
+            continue;
+        }
+
+        if (ch == '\n') {
+            break;
+        }
+
+        /* Ignore carriage returns and Telnet NUL terminators. */
+        if (ch == '\r' || ch == '\0') {
+            continue;
+        }
+
+        if (position < bufferSize - 1) {
+            buffer[position++] = (char)ch;
+        } else {
+            overflow = 1;
+        }
+    }
+
+    buffer[position] = '\0';
+
+    if (overflow) {
+        return -2;
+    }
+
+    return 1;
+}
+
+int parseIntegerInput(const char *input, int *value)
+{
+    if (input == NULL || value == NULL) {
+        return -1;
+    }
+
+    while (isspace((unsigned char)*input)) {
+        input++;
+    }
+
+    if (*input == '\0') {
+        return -1;
+    }
+
+    errno = 0;
+
+    char *endPointer;
+
+    long parsedValue = strtol(input, &endPointer, 10);
+
+    if (input == endPointer || errno == ERANGE) {
+        return -1;
+    }
+
+    while (isspace((unsigned char)*endPointer)) {
+        endPointer++;
+    }
+
+    if (*endPointer != '\0' ||
+        parsedValue < INT_MIN ||
+        parsedValue > INT_MAX) {
+        return -1;
+    }
+
+    *value = (int)parsedValue;
+
+    return 0;
+}
+
+int parseDoubleInput(const char *input, double *value)
+{
+    if (input == NULL || value == NULL) {
+        return -1;
+    }
+
+    while (isspace((unsigned char)*input)) {
+        input++;
+    }
+
+    if (*input == '\0') {
+        return -1;
+    }
+
+    errno = 0;
+
+    char *endPointer;
+
+    double parsedValue = strtod(input, &endPointer);
+
+    if (input == endPointer ||
+        errno == ERANGE ||
+        !isfinite(parsedValue)) {
+        return -1;
+    }
+
+    while (isspace((unsigned char)*endPointer)) {
+        endPointer++;
+    }
+
+    if (*endPointer != '\0') {
+        return -1;
+    }
+
+    *value = parsedValue;
+
+    return 0;
+}
+
+int readValidK(int clientSocket, int sampleCount, int *k)
+{
+    char input[STRING_BUFFER_LIMIT];
+
+    while (1) {
+
+        if (sendFormatted(
+                clientSocket,
+                "Enter number of nearest neighbors k (1 - %d):\r\n> ",
+                sampleCount) != 0) {
+            return -1;
+        }
+
+        int result = readClientLine(
+            clientSocket,
+            input,
+            sizeof(input)
+        );
+
+        if (result == 0 || result == -1) {
+            return -1;
+        }
+
+        if (result == -2) {
+            sendAll(clientSocket,
+                    "Error: Input is too long. Please try again.\r\n");
+            continue;
+        }
+
+        int parsedK;
+
+        if (parseIntegerInput(input, &parsedK) != 0) {
+            sendAll(clientSocket,
+                    "Error: Please enter a valid integer.\r\n");
+            continue;
+        }
+
+        if (parsedK < 1 || parsedK > sampleCount) {
+            sendFormatted(
+                clientSocket,
+                "Error: k must be between 1 and %d.\r\n",
+                sampleCount
+            );
+            continue;
+        }
+
+        *k = parsedK;
+
+        return 0;
+    }
+}
+
+int readValidFeature(
+    int clientSocket,
+    const char *featureName,
+    double minValue,
+    double maxValue,
+    double *value
+)
+{
+    char input[STRING_BUFFER_LIMIT];
+
+    while (1) {
+
+        if (sendFormatted(
+                clientSocket,
+                "%s (%.4f - %.4f):\r\n> ",
+                featureName,
+                minValue,
+                maxValue) != 0) {
+            return -1;
+        }
+
+        int result = readClientLine(
+            clientSocket,
+            input,
+            sizeof(input)
+        );
+
+        if (result == 0 || result == -1) {
+            return -1;
+        }
+
+        if (result == -2) {
+            sendAll(clientSocket,
+                    "Error: Input is too long. Please try again.\r\n");
+            continue;
+        }
+
+        double parsedValue;
+
+        if (parseDoubleInput(input, &parsedValue) != 0) {
+            sendAll(clientSocket,
+                    "Error: Please enter a valid numeric value.\r\n");
+            continue;
+        }
+
+        if (parsedValue < minValue || parsedValue > maxValue) {
+            sendFormatted(
+                clientSocket,
+                "Error: Value must be within [%.4f, %.4f].\r\n",
+                minValue,
+                maxValue
+            );
+            continue;
+        }
+
+        *value = parsedValue;
+
+        return 0;
+    }
+}
+
+double calculateQueryDistance(
+    const Dataset *dataset,
+    const double query[],
+    int patientIndex
+)
+{
+    double sum = 0.0;
+
+    for (int j = 0; j < dataset->featureCount; j++) {
+
+        size_t index =
+            (size_t)patientIndex * MAX_FEATURES + j;
+
+        double difference =
+            query[j] - dataset->features[index];
+
+        sum += difference * difference;
+    }
+
+    return sqrt(sum);
+}
+
+int performPrediction(
+    int clientSocket,
+    const Dataset *dataset,
+    const double rawFeatures[],
+    int k
+)
+{
+    double normalizedQuery[DATASET_FEATURE_COUNT];
+
+    /*
+     * Step 1: Normalize the client's input.
+     */
+    for (int j = 0; j < dataset->featureCount; j++) {
+
+        double minValue = dataset->featureMin[j];
+        double maxValue = dataset->featureMax[j];
+
+        if (maxValue == minValue) {
+            normalizedQuery[j] = 0.0;
+        } else {
+            normalizedQuery[j] =
+                (rawFeatures[j] - minValue) /
+                (maxValue - minValue);
+        }
+    }
+
+    if (sendAll(clientSocket, "\r\nNormalized Input Vector:\r\n[") != 0) {
+        return -1;
+    }
+
+    for (int j = 0; j < dataset->featureCount; j++) {
+
+        if (sendFormatted(
+                clientSocket,
+                "%s%.4f",
+                j == 0 ? "" : ", ",
+                normalizedQuery[j]) != 0) {
+            return -1;
+        }
+    }
+
+    if (sendAll(clientSocket,
+                "]\r\n\r\nCalculating 8D Euclidean Distances across ") != 0) {
+        return -1;
+    }
+
+    if (sendFormatted(
+            clientSocket,
+            "%d records...\r\n",
+            dataset->sampleCount) != 0) {
+        return -1;
+    }
+
+    /*
+     * Step 2: Allocate storage for all dataset neighbors.
+     */
+    Neighbor *neighbors = malloc(
+        (size_t)dataset->sampleCount * sizeof(Neighbor)
+    );
+
+    if (neighbors == NULL) {
+        sendAll(clientSocket,
+                "Server error: Unable to allocate prediction memory.\r\n");
+        return -1;
+    }
+
+    /*
+     * Step 3: Calculate distances to all dataset records.
+     */
+    for (int i = 0; i < dataset->sampleCount; i++) {
+
+        neighbors[i].distance = calculateQueryDistance(
+            dataset,
+            normalizedQuery,
+            i
+        );
+
+        neighbors[i].outcome = dataset->outcomes[i];
+    }
+
+    /*
+     * Step 4: Sort all neighbors by ascending distance.
+     */
+    qsort(
+        neighbors,
+        (size_t)dataset->sampleCount,
+        sizeof(Neighbor),
+        compareNeighbors
+    );
+
+    /*
+     * Step 5: Display the k nearest neighbors.
+     */
+    if (sendFormatted(
+            clientSocket,
+            "\r\nTop %d Nearest Neighbors:\r\n",
+            k) != 0) {
+
+        free(neighbors);
+        return -1;
+    }
+
+    int diabeticCount = 0;
+
+    for (int i = 0; i < k; i++) {
+
+        if (neighbors[i].outcome == 1) {
+            diabeticCount++;
+        }
+
+        if (sendFormatted(
+                clientSocket,
+                "#%d Distance: %.4f | Outcome: %d (%s)\r\n",
+                i + 1,
+                neighbors[i].distance,
+                neighbors[i].outcome,
+                neighbors[i].outcome == 1
+                    ? "Diabetic"
+                    : "Non-Diabetic") != 0) {
+
+            free(neighbors);
+            return -1;
+        }
+    }
+
+    /*
+     * Step 6: Calculate diabetes probability.
+     */
+    double probability =
+        ((double)diabeticCount / k) * 100.0;
+
+    if (sendAll(clientSocket,
+                "\r\nDIABETES PREDICTION RESULTS:\r\n") != 0) {
+
+        free(neighbors);
+        return -1;
+    }
+
+    if (sendFormatted(
+            clientSocket,
+            "Diabetic Neighbors: %d / %d\r\n"
+            "Calculated Diabetes Probability: %.2f%%\r\n",
+            diabeticCount,
+            k,
+            probability) != 0) {
+
+        free(neighbors);
+        return -1;
+    }
+
+    /* Release prediction memory. */
+    free(neighbors);
+
+    return 0;
+}
+
+int handleClient(
+    int clientSocket,
+    const Dataset *dataset,
+    double cvAccuracy
+)
+{
+    if (sendAll(
+            clientSocket,
+            "\r\nWELCOME TO DIABETES PROBABILITY PREDICTION SERVER\r\n"
+        ) != 0) {
+        return -1;
+    }
+
+    if (sendFormatted(
+            clientSocket,
+            "Dataset: diabetes.csv (%d records | "
+            "10-Fold CV Accuracy: %.2f%%)\r\n\r\n",
+            dataset->sampleCount,
+            cvAccuracy) != 0) {
+        return -1;
+    }
+
+    /* Display original feature boundaries. */
+    if (sendAll(
+            clientSocket,
+            "Valid dataset feature bounds:\r\n"
+        ) != 0) {
+        return -1;
+    }
+
+    for (int j = 0; j < dataset->featureCount; j++) {
+
+        if (sendFormatted(
+                clientSocket,
+                "%s: %.4f - %.4f\r\n",
+                expectedHeader[j],
+                dataset->featureMin[j],
+                dataset->featureMax[j]) != 0) {
+            return -1;
+        }
+    }
+
+    while (1) {
+
+        int k;
+
+        /* Request and validate k. */
+        if (readValidK(
+                clientSocket,
+                dataset->sampleCount,
+                &k) != 0) {
+            break;
+        }
+
+        double rawFeatures[DATASET_FEATURE_COUNT];
+
+        if (sendAll(
+                clientSocket,
+                "\r\nEnter patient attributes within valid dataset bounds.\r\n"
+            ) != 0) {
+            break;
+        }
+
+        /* Request all eight patient features. */
+        int inputFailed = 0;
+
+        for (int j = 0; j < dataset->featureCount; j++) {
+
+            if (readValidFeature(
+                    clientSocket,
+                    expectedHeader[j],
+                    dataset->featureMin[j],
+                    dataset->featureMax[j],
+                    &rawFeatures[j]) != 0) {
+
+                inputFailed = 1;
+                break;
+            }
+        }
+
+        if (inputFailed) {
+            break;
+        }
+
+        /* Perform the prediction. */
+        if (performPrediction(
+                clientSocket,
+                dataset,
+                rawFeatures,
+                k) != 0) {
+            break;
+        }
+
+        /* Ask whether the client wants another prediction. */
+        while (1) {
+
+            char answer[STRING_BUFFER_LIMIT];
+
+            if (sendAll(
+                    clientSocket,
+                    "\r\nDo you want to perform another prediction? (y/N):\r\n> "
+                ) != 0) {
+                return -1;
+            }
+
+            int result = readClientLine(
+                clientSocket,
+                answer,
+                sizeof(answer)
+            );
+
+            if (result == 0 || result == -1) {
+                return -1;
+            }
+
+            if (result == -2) {
+                sendAll(clientSocket,
+                        "Please enter y or n.\r\n");
+                continue;
+            }
+
+            char *response = answer;
+
+            while (isspace((unsigned char)*response)) {
+                response++;
+            }
+
+            if (*response == '\0' ||
+                tolower((unsigned char)*response) == 'n') {
+
+                goto session_finished;
+            }
+
+            if (tolower((unsigned char)*response) == 'y' &&
+                response[1] == '\0') {
+                break;
+            }
+
+            sendAll(clientSocket,
+                    "Invalid response. Please enter y or n.\r\n");
+        }
+    }
+
+session_finished:
+
+    sendAll(
+        clientSocket,
+        "\r\nThank you for using DIABETES PROBABILITY PREDICTION SERVER!\r\n"
+        "Good Bye!\r\n"
+    );
+
+    return 0;
+}
+
+int runPredictionServer(
+    const Dataset *dataset,
+    double cvAccuracy
+)
+{
+    int serverSocket;
+    int clientSocket;
+
+    struct sockaddr_in serverAddress;
+
+    /* Step 1: Create the TCP socket. */
+    serverSocket = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (serverSocket < 0) {
+        perror("[SERVER] Socket creation failed");
+        return -1;
+    }
+
+    /* Allow the port to be reused after server shutdown. */
+    int reuseAddress = 1;
+
+    if (setsockopt(
+            serverSocket,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &reuseAddress,
+            sizeof(reuseAddress)) < 0) {
+
+        perror("[SERVER] setsockopt failed");
+        close(serverSocket);
+        return -1;
+    }
+
+    /* Step 2: Configure the server address. */
+    memset(&serverAddress, 0, sizeof(serverAddress));
+
+    serverAddress.sin_family = AF_INET;
+    serverAddress.sin_addr.s_addr = htonl(INADDR_ANY);
+    serverAddress.sin_port = htons((unsigned short)PORT_NUMBER);
+
+    /* Step 3: Bind the socket to port 60000. */
+    if (bind(
+            serverSocket,
+            (struct sockaddr *)&serverAddress,
+            sizeof(serverAddress)) < 0) {
+
+        perror("[SERVER] Bind failed");
+        close(serverSocket);
+        return -1;
+    }
+
+    /* Step 4: Start listening for client connections. */
+    if (listen(serverSocket, 5) < 0) {
+
+        perror("[SERVER] Listen failed");
+        close(serverSocket);
+        return -1;
+    }
+
+    printf(
+        "\n[SERVER] Listening on port %d... Waiting for telnet client...\n",
+        PORT_NUMBER
+    );
+
+    /* Step 5: Accept and handle client connections. */
+    while (1) {
+
+        struct sockaddr_in clientAddress;
+        socklen_t clientLength = sizeof(clientAddress);
+
+        clientSocket = accept(
+            serverSocket,
+            (struct sockaddr *)&clientAddress,
+            &clientLength
+        );
+
+        if (clientSocket < 0) {
+
+            if (errno == EINTR) {
+                continue;
+            }
+
+            perror("[SERVER] Client accept failed");
+            break;
+        }
+
+        char clientIP[INET_ADDRSTRLEN] = {0};
+
+        inet_ntop(
+            AF_INET,
+            &clientAddress.sin_addr,
+            clientIP,
+            sizeof(clientIP)
+        );
+
+        printf(
+            "[SERVER] Client connected from %s:%d\n",
+            clientIP,
+            ntohs(clientAddress.sin_port)
+        );
+
+        /* Handle this client before accepting another one. */
+        handleClient(clientSocket, dataset, cvAccuracy);
+
+        printf("[SERVER] Client session ended.\n");
+
+        close(clientSocket);
+
+        printf(
+            "[SERVER] Listening on port %d... Waiting for telnet client...\n",
+            PORT_NUMBER
+        );
+    }
+
+    close(serverSocket);
+
+    return -1;
+}
+
+
+
+/* =========================================
    MAIN FUNCTION
    ========================================= */
 
 int main(void)
 {
     Dataset dataset = {0};
+    double cvAccuracy = 0.0;
 
     printf("\n");
     printf("========================================\n");
@@ -1060,14 +1883,25 @@ int main(void)
         freeDataset(&dataset);
         return 1;
     }
+    /* NORMALIZATION COMPLETED */
 
     /* STAGE 3: Perform 10-fold cross-validation. */
-    if (runCrossValidation(&dataset, DEFAULT_K) != 0) {
+    if (runCrossValidation(&dataset, DEFAULT_K, &cvAccuracy) != 0) {
         fprintf(stderr, "[SERVER] Cross-validation failed.\n");
         freeDataset(&dataset);
         return EXIT_FAILURE;
     }
+    /* CROSS VALIDATION WITH K-NN COMPLETED */
 
+    /* STAGE 4: Start TCP prediction server. */
+    if (runPredictionServer(&dataset, cvAccuracy) != 0) {
+
+        fprintf(stderr, "[SERVER] TCP server stopped unexpectedly.\n");
+
+        freeDataset(&dataset);
+
+        return EXIT_FAILURE;
+    }
 
 
 
