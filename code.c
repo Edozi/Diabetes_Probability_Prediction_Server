@@ -767,6 +767,7 @@ int compareNeighbors(const void *a, const void *b)
     return 0;
 }
 
+/* This is the main cross validation k-NN function */
 void *crossValidationWorker(void *arg)
 {
     FoldThreadArgs *args = (FoldThreadArgs *)arg;
@@ -876,6 +877,7 @@ void *crossValidationWorker(void *arg)
     return NULL;
 }
 
+/* This is the cross validation workflow orchestrator */
 int runCrossValidation(Dataset *dataset, int k)
 {
     if (dataset == NULL ||
