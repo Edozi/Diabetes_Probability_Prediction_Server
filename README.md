@@ -1,4 +1,3 @@
-::: {align="center"}
 # Diabetes Prediction Server
 
 ### A Multithreaded k-Nearest Neighbors (k-NN) Prediction System in C
@@ -292,7 +291,7 @@ Linux virtual machine.
 Clone the repository:
 
 ``` bash
-git clone <REPOSITORY_URL>
+git clone <https://github.com/Edozi/Diabetes_Probability_Prediction_Server.git>
 cd <REPOSITORY_DIRECTORY>
 ```
 
@@ -525,8 +524,6 @@ threads can safely read it.
 
 ------------------------------------------------------------------------
 
-::: {align="center"}
 **Operating Systems Project**
-
 *Implemented in C using POSIX Threads and TCP Sockets.*
-:::
+
