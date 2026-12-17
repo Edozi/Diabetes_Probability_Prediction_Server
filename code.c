@@ -58,7 +58,6 @@ typedef struct {
     int outcome;
 } Neighbor;
 
-
 typedef struct {
     Dataset *dataset;
 
@@ -70,6 +69,13 @@ typedef struct {
     double accuracy;
     int correctPredictions;
 } FoldThreadArgs;
+
+typedef struct {
+    int clientSocket;
+    struct sockaddr_in clientAddress;
+    const Dataset *dataset;
+    double cvAccuracy;
+} ClientThreadArgs;
 
 /* =========================================
    EXPECTED CSV HEADER
@@ -88,27 +94,6 @@ static const char *expectedHeader[] = {
     "Outcome"
 
 };
-
-
-/* =========================================
-   FUNCTION DECLARATIONS
-   ========================================= */
-
-static char *trimWhitespace(char *str);
-
-static int parseDouble(const char *text, double *value);
-
-static int validateHeader(char *line);
-
-static int parsePatientRecord(
-    char *line,
-    double *features,
-    int *outcome
-);
-
-int loadDataset(const char *filename, Dataset *dataset);
-
-void freeDataset(Dataset *dataset);
 
 
 /* =========================================
@@ -1718,25 +1703,81 @@ session_finished:
     return 0;
 }
 
-int runPredictionServer(
-    const Dataset *dataset,
-    double cvAccuracy
-)
+void *clientHandlerThread(void *arg)
+{
+    ClientThreadArgs *clientArgs = (ClientThreadArgs *)arg;
+
+    int clientSocket = clientArgs->clientSocket;
+    struct sockaddr_in clientAddress = clientArgs->clientAddress;
+
+    const Dataset *dataset = clientArgs->dataset;
+    double cvAccuracy = clientArgs->cvAccuracy;
+
+    char clientIP[INET_ADDRSTRLEN];
+
+    if (inet_ntop(
+            AF_INET,
+            &clientAddress.sin_addr,
+            clientIP,
+            sizeof(clientIP)) == NULL) {
+        strcpy(clientIP, "Unknown");
+    }
+
+    int clientPort = ntohs(clientAddress.sin_port);
+
+    printf(
+        "[SERVER] Client connected: %s:%d (Thread ID: %lu)\n",
+        clientIP,
+        clientPort,
+        (unsigned long)pthread_self()
+    );
+
+    /* Handle this client's prediction session. */
+    if (handleClient(clientSocket, dataset, cvAccuracy) != 0) {
+        fprintf(
+            stderr,
+            "[SERVER] Error while handling client %s:%d\n",
+            clientIP,
+            clientPort
+        );
+    }
+
+    /* Each client thread owns and closes its socket. */
+    close(clientSocket);
+
+    printf(
+        "[SERVER] Client disconnected: %s:%d\n",
+        clientIP,
+        clientPort
+    );
+
+    free(clientArgs);
+
+    return NULL;
+}
+
+int runPredictionServer(const Dataset *dataset, double cvAccuracy)
 {
     int serverSocket;
     int clientSocket;
 
     struct sockaddr_in serverAddress;
+    struct sockaddr_in clientAddress;
 
-    /* Step 1: Create the TCP socket. */
+    socklen_t clientAddressLength;
+
+    pthread_t clientThread;
+    pthread_attr_t threadAttributes;
+
+    /* Create TCP socket. */
     serverSocket = socket(AF_INET, SOCK_STREAM, 0);
 
-    if (serverSocket < 0) {
+    if (serverSocket == -1) {
         perror("[SERVER] Socket creation failed");
         return -1;
     }
 
-    /* Allow the port to be reused after server shutdown. */
+    /* Allow address reuse. */
     int reuseAddress = 1;
 
     if (setsockopt(
@@ -1744,99 +1785,135 @@ int runPredictionServer(
             SOL_SOCKET,
             SO_REUSEADDR,
             &reuseAddress,
-            sizeof(reuseAddress)) < 0) {
+            sizeof(reuseAddress)) == -1) {
 
         perror("[SERVER] setsockopt failed");
         close(serverSocket);
         return -1;
     }
 
-    /* Step 2: Configure the server address. */
+    /* Configure server address. */
     memset(&serverAddress, 0, sizeof(serverAddress));
 
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_addr.s_addr = htonl(INADDR_ANY);
-    serverAddress.sin_port = htons((unsigned short)PORT_NUMBER);
+    serverAddress.sin_addr.s_addr = INADDR_ANY;
+    serverAddress.sin_port = htons(PORT_NUMBER);
 
-    /* Step 3: Bind the socket to port 60000. */
+    /* Bind socket to port. */
     if (bind(
             serverSocket,
             (struct sockaddr *)&serverAddress,
-            sizeof(serverAddress)) < 0) {
+            sizeof(serverAddress)) == -1) {
 
         perror("[SERVER] Bind failed");
         close(serverSocket);
         return -1;
     }
 
-    /* Step 4: Start listening for client connections. */
-    if (listen(serverSocket, 5) < 0) {
-
+    /* Start listening for incoming connections. */
+    if (listen(serverSocket, 10) == -1) {
         perror("[SERVER] Listen failed");
         close(serverSocket);
         return -1;
     }
 
+    /* Configure client threads as detached. */
+    if (pthread_attr_init(&threadAttributes) != 0) {
+        fprintf(stderr, "[SERVER] Thread attribute initialization failed.\n");
+        close(serverSocket);
+        return -1;
+    }
+
+    if (pthread_attr_setdetachstate(
+            &threadAttributes,
+            PTHREAD_CREATE_DETACHED) != 0) {
+
+        fprintf(stderr, "[SERVER] Could not configure detached threads.\n");
+
+        pthread_attr_destroy(&threadAttributes);
+        close(serverSocket);
+        return -1;
+    }
+
     printf(
-        "\n[SERVER] Listening on port %d... Waiting for telnet client...\n",
+        "\n[SERVER] Listening on port %d...\n",
         PORT_NUMBER
     );
 
-    /* Step 5: Accept and handle client connections. */
+    printf("[SERVER] Waiting for client connections...\n");
+
+    /* Continuously accept incoming clients. */
     while (1) {
 
-        struct sockaddr_in clientAddress;
-        socklen_t clientLength = sizeof(clientAddress);
+        clientAddressLength = sizeof(clientAddress);
 
         clientSocket = accept(
             serverSocket,
             (struct sockaddr *)&clientAddress,
-            &clientLength
+            &clientAddressLength
         );
 
-        if (clientSocket < 0) {
+        if (clientSocket == -1) {
 
             if (errno == EINTR) {
                 continue;
             }
 
-            perror("[SERVER] Client accept failed");
-            break;
+            perror("[SERVER] Accept failed");
+            continue;
         }
 
-        char clientIP[INET_ADDRSTRLEN] = {0};
+        /* Allocate memory for this client's thread arguments. */
+        ClientThreadArgs *clientArgs =
+            malloc(sizeof(ClientThreadArgs));
 
-        inet_ntop(
-            AF_INET,
-            &clientAddress.sin_addr,
-            clientIP,
-            sizeof(clientIP)
+        if (clientArgs == NULL) {
+
+            fprintf(stderr, "[SERVER] Memory allocation failed.\n");
+
+            close(clientSocket);
+            continue;
+        }
+
+        clientArgs->clientSocket = clientSocket;
+        clientArgs->clientAddress = clientAddress;
+        clientArgs->dataset = dataset;
+        clientArgs->cvAccuracy = cvAccuracy;
+
+        /* Create a dedicated thread for this client. */
+        int threadResult = pthread_create(
+            &clientThread,
+            &threadAttributes,
+            clientHandlerThread,
+            clientArgs
         );
 
+        if (threadResult != 0) {
+
+            fprintf(
+                stderr,
+                "[SERVER] Could not create client thread: %s\n",
+                strerror(threadResult)
+            );
+
+            close(clientSocket);
+            free(clientArgs);
+            continue;
+        }
+
         printf(
-            "[SERVER] Client connected from %s:%d\n",
-            clientIP,
-            ntohs(clientAddress.sin_port)
-        );
-
-        /* Handle this client before accepting another one. */
-        handleClient(clientSocket, dataset, cvAccuracy);
-
-        printf("[SERVER] Client session ended.\n");
-
-        close(clientSocket);
-
-        printf(
-            "[SERVER] Listening on port %d... Waiting for telnet client...\n",
-            PORT_NUMBER
+            "[SERVER] Client thread created successfully. "
+            "Thread ID: %lu\n",
+            (unsigned long)clientThread
         );
     }
 
+    /* These statements are reached only if the loop is changed to exit. */
+    pthread_attr_destroy(&threadAttributes);
     close(serverSocket);
 
-    return -1;
+    return 0;
 }
-
 
 
 /* =========================================
